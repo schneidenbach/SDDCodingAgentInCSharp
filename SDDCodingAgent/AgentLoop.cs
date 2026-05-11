@@ -4,6 +4,7 @@ using OpenAI;
 using OpenAI.Responses;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 
 internal sealed record AgentLoopOptions(
     string ApiKey,
@@ -17,6 +18,10 @@ internal sealed class AgentLoop
     private const string UserRole = "user";
     private const string AssistantRole = "assistant";
     private const string CompactedSummaryPrefix = "Compacted prior conversation context:";
+    private static readonly JsonSerializerOptions PlanJsonSerializerOptions = new(JsonSerializerDefaults.Web)
+    {
+        TypeInfoResolver = new DefaultJsonTypeInfoResolver()
+    };
 
     private const string Instructions = """
     You are a pragmatic AI coding assistant running inside a C# demo harness.
@@ -36,16 +41,49 @@ internal sealed class AgentLoop
     assistant messages in local SQLite sessions and can compact older chat
     history into a summary. Prefer reading files before proposing code changes
     when repository context matters.
+
+    You also have EnterPlanMode. Use it when the user explicitly asks to plan
+    before implementation, or when a request needs clarification and a reviewed
+    plan before code edits.
+    """;
+
+    private const string PlanQuestionInstructions = """
+    You generate clarifying questions for plan mode in a coding-agent harness.
+
+    Return structured output only. Ask concise questions that materially affect
+    the implementation plan. Do not ask for facts the planning agent can inspect
+    from the repository with read-only tools. Prefer 2-5 questions when there
+    are meaningful unknowns; return an empty list when the request is already
+    sufficiently specified.
+    """;
+
+    private const string PlanInstructions = """
+    You are the read-only planning agent for a C# demo coding harness.
+
+    You may inspect the repository with ListFiles, ReadFile, and SearchFiles.
+    You cannot edit, write, delete, run shell commands, or otherwise mutate the
+    workspace. Use the user's request, the user's plan-mode answers, and any
+    repository context you need to create a practical implementation plan.
+
+    Return a concise plan that the regular coding agent can execute. Include
+    the intended files or areas to change, the implementation steps, and the
+    verification to run. Do not include filler.
     """;
 
     private readonly AgentLoopOptions _options;
     private readonly SessionStore _sessionStore;
     private readonly ChatCompactor _chatCompactor;
     private readonly DebugLogger _debugLogger;
+    private readonly AgentModeTools _modeTools;
     private readonly AIAgent _currentAgent;
+    private readonly AIAgent _planningAgent;
+    private readonly IChatClient _planningChatClient;
     private AgentSession? _currentSession;
     private long? _currentSessionId;
     private bool _currentSessionNeedsHydration;
+    private bool _isPlanMode;
+    private bool _enterPlanModeRequested;
+    private string? _enterPlanModeReason;
 
     public AgentLoop(AgentLoopOptions options)
     {
@@ -53,7 +91,10 @@ internal sealed class AgentLoop
         _sessionStore = new SessionStore(options.HarnessDirectory);
         _debugLogger = new DebugLogger();
         _chatCompactor = new ChatCompactor(options.ApiKey, options.Model, _debugLogger);
-        _currentAgent = CreateAgent(options, _debugLogger);
+        _modeTools = new AgentModeTools(RequestEnterPlanMode, ExitPlanMode);
+        _currentAgent = CreateAgent(options, _debugLogger, _modeTools);
+        _planningAgent = CreatePlanningAgent(options);
+        _planningChatClient = CreatePlanningChatClient(options);
     }
 
     public async Task RunConversationAsync()
@@ -62,6 +103,7 @@ internal sealed class AgentLoop
 
         Console.WriteLine($"SDD Coding Agent ({_options.Model})");
         Console.WriteLine("Type / for commands. Type /exit to quit.");
+        Console.WriteLine("Press Tab at the prompt to toggle plan mode.");
         Console.WriteLine(_options.SkillsDirectory is null
             ? "Skills: none"
             : $"Skills: {_options.SkillsDirectory}");
@@ -70,7 +112,10 @@ internal sealed class AgentLoop
         {
             Console.WriteLine();
 
-            var input = ConsoleInput.ReadLineWithSlashCommands(SlashCommands.All);
+            var inputResult = ConsoleInput.ReadLineWithSlashCommands(SlashCommands.All, _isPlanMode);
+            _isPlanMode = inputResult.IsPlanMode;
+
+            var input = inputResult.Text;
             if (ShouldExit(input))
             {
                 break;
@@ -102,25 +147,24 @@ internal sealed class AgentLoop
                 _currentSession = session;
             }
 
-            Console.WriteLine();
-            LogMainAgentRequest(input, previousContext, useExplicitContext);
-            Console.Write("assistant: ");
-
-            var assistantResponse = new StringBuilder();
-            var loggedHostedToolUpdates = new HashSet<string>(StringComparer.Ordinal);
-            await foreach (var update in RunAgentStreamingAsync(input, session, previousContext, useExplicitContext))
+            if (_isPlanMode)
             {
-                LogHostedToolUpdates(update, loggedHostedToolUpdates);
-                Console.Write(update.Text);
-                assistantResponse.Append(update.Text);
+                await RunPlanModeAsync(input, sessionId, session, previousContext, useExplicitContext);
+                continue;
             }
 
-            Console.WriteLine();
+            _enterPlanModeRequested = false;
+            _enterPlanModeReason = null;
 
-            var assistantText = assistantResponse.ToString();
+            var assistantText = await RunMainAgentTurnAsync(input, session, previousContext, useExplicitContext);
             if (!string.IsNullOrWhiteSpace(assistantText))
             {
                 _sessionStore.AddMessage(sessionId, AssistantRole, assistantText);
+            }
+
+            if (_enterPlanModeRequested)
+            {
+                await RunPlanModeAsync(input, sessionId, session, previousContext, useExplicitContext);
             }
         }
     }
@@ -164,6 +208,30 @@ internal sealed class AgentLoop
         }
 
         return true;
+    }
+
+    private async Task<string> RunMainAgentTurnAsync(
+        string input,
+        AgentSession session,
+        StoredConversationContext previousContext,
+        bool useExplicitContext)
+    {
+        Console.WriteLine();
+        LogMainAgentRequest(input, previousContext, useExplicitContext);
+        Console.Write("assistant: ");
+
+        var assistantResponse = new StringBuilder();
+        var loggedHostedToolUpdates = new HashSet<string>(StringComparer.Ordinal);
+        await foreach (var update in RunAgentStreamingAsync(input, session, previousContext, useExplicitContext))
+        {
+            LogHostedToolUpdates(update, loggedHostedToolUpdates);
+            Console.Write(update.Text);
+            assistantResponse.Append(update.Text);
+        }
+
+        Console.WriteLine();
+
+        return assistantResponse.ToString();
     }
 
     private void ClearCurrentContext()
@@ -286,6 +354,162 @@ internal sealed class AgentLoop
         Console.WriteLine($"Compacted session {sessionId} through message {throughMessageId} into summary {summaryId}.");
     }
 
+    private async Task RunPlanModeAsync(
+        string originalRequest,
+        long sessionId,
+        AgentSession mainAgentSession,
+        StoredConversationContext previousContext,
+        bool useExplicitContext)
+    {
+        _isPlanMode = true;
+
+        var enterPlanModeReason = _enterPlanModeReason;
+        _enterPlanModeRequested = false;
+        _enterPlanModeReason = null;
+
+        if (!string.IsNullOrWhiteSpace(enterPlanModeReason))
+        {
+            Console.WriteLine();
+            Console.WriteLine($"[plan mode] {enterPlanModeReason}");
+        }
+
+        var questions = await GeneratePlanQuestionsAsync(originalRequest, previousContext);
+        var answers = AskPlanQuestions(questions);
+        if (answers.Count > 0)
+        {
+            _sessionStore.AddMessage(sessionId, UserRole, FormatPlanAnswers(answers));
+        }
+
+        var plan = await GeneratePlanAsync(originalRequest, previousContext, answers);
+        if (string.IsNullOrWhiteSpace(plan))
+        {
+            Console.WriteLine("Plan mode did not produce a plan.");
+            return;
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("plan:");
+        Console.WriteLine(plan);
+        _sessionStore.AddMessage(sessionId, AssistantRole, plan);
+
+        if (!PromptForPlanApproval())
+        {
+            Console.WriteLine("Plan not accepted. Staying in plan mode.");
+            return;
+        }
+
+        _modeTools.ExitPlanMode(plan);
+
+        var executionInput = CreatePlanExecutionPrompt(originalRequest, plan, answers);
+        _sessionStore.AddMessage(sessionId, UserRole, executionInput);
+
+        var assistantText = await RunMainAgentTurnAsync(
+            executionInput,
+            mainAgentSession,
+            previousContext,
+            useExplicitContext);
+        if (!string.IsNullOrWhiteSpace(assistantText))
+        {
+            _sessionStore.AddMessage(sessionId, AssistantRole, assistantText);
+        }
+    }
+
+    private async Task<IReadOnlyList<PlanQuestion>> GeneratePlanQuestionsAsync(
+        string originalRequest,
+        StoredConversationContext previousContext)
+    {
+        var prompt = $"""
+        The user has entered plan mode for this request:
+
+        {originalRequest}
+
+        Generate the clarifying questions to ask before creating the plan.
+        """;
+
+        var messages = ToChatMessages(previousContext, prompt);
+        LogStructuredRequest("plan questions", PlanQuestionInstructions, messages);
+
+        var response = await _planningChatClient.GetResponseAsync<PlanQuestionSet>(
+            messages,
+            PlanJsonSerializerOptions,
+            new ChatOptions
+            {
+                Instructions = PlanQuestionInstructions,
+                MaxOutputTokens = 1000,
+                Reasoning = new ReasoningOptions
+                {
+                    Effort = ReasoningEffort.ExtraHigh
+                }
+            },
+            useJsonSchemaResponseFormat: true);
+
+        if (!response.TryGetResult(out var questionSet) || questionSet is null)
+        {
+            return [];
+        }
+
+        return questionSet.Questions
+            .Where(question => !string.IsNullOrWhiteSpace(question.Question))
+            .Take(6)
+            .ToList();
+    }
+
+    private IReadOnlyList<PlanAnswer> AskPlanQuestions(IReadOnlyList<PlanQuestion> questions)
+    {
+        if (questions.Count == 0)
+        {
+            return [];
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("plan mode: answer these before I draft the plan.");
+
+        var answers = new List<PlanAnswer>();
+        for (var index = 0; index < questions.Count; index++)
+        {
+            var question = questions[index].Question.Trim();
+            Console.Write($"  {index + 1}. {question} ");
+            var answer = Console.ReadLine()?.Trim();
+            answers.Add(new PlanAnswer(question, string.IsNullOrWhiteSpace(answer) ? "(no answer)" : answer));
+        }
+
+        return answers;
+    }
+
+    private async Task<string> GeneratePlanAsync(
+        string originalRequest,
+        StoredConversationContext previousContext,
+        IReadOnlyList<PlanAnswer> answers)
+    {
+        var prompt = CreatePlanPrompt(originalRequest, answers);
+        var messages = ToChatMessages(previousContext, prompt);
+        LogStructuredRequest("plan agent", PlanInstructions, messages);
+
+        var session = await _planningAgent.CreateSessionAsync();
+        var plan = new StringBuilder();
+        await foreach (var update in _planningAgent.RunStreamingAsync(messages, session))
+        {
+            plan.Append(update.Text);
+        }
+
+        return plan.ToString().Trim();
+    }
+
+    private void RequestEnterPlanMode(string reason)
+    {
+        _enterPlanModeRequested = true;
+        _enterPlanModeReason = string.IsNullOrWhiteSpace(reason)
+            ? null
+            : reason.Trim();
+    }
+
+    private void ExitPlanMode(string plan)
+    {
+        _isPlanMode = false;
+        _enterPlanModeRequested = false;
+        _enterPlanModeReason = null;
+    }
+
     private async IAsyncEnumerable<AgentResponseUpdate> RunAgentStreamingAsync(
         string input,
         AgentSession session,
@@ -336,6 +560,89 @@ internal sealed class AgentLoop
         }
 
         _debugLogger.LogLlmRequest("main agent", _options.Model, messages);
+    }
+
+    private void LogStructuredRequest(
+        string name,
+        string instructions,
+        IEnumerable<ChatMessage> messages)
+    {
+        if (!_debugLogger.IsEnabled)
+        {
+            return;
+        }
+
+        _debugLogger.LogLlmRequest(
+            name,
+            _options.Model,
+            [new DebugMessage("system", instructions), .. messages.Select(ToDebugMessage)]);
+    }
+
+    private static string CreatePlanPrompt(string originalRequest, IReadOnlyList<PlanAnswer> answers)
+    {
+        var builder = new StringBuilder();
+        builder.AppendLine("Create an implementation plan for this request.");
+        builder.AppendLine();
+        builder.AppendLine("Original request:");
+        builder.AppendLine(originalRequest);
+        builder.AppendLine();
+
+        if (answers.Count > 0)
+        {
+            builder.AppendLine("Plan-mode answers:");
+            foreach (var answer in answers)
+            {
+                builder.AppendLine($"- Q: {answer.Question}");
+                builder.AppendLine($"  A: {answer.Answer}");
+            }
+
+            builder.AppendLine();
+        }
+
+        builder.AppendLine("Inspect repository files if needed, then return the plan.");
+        return builder.ToString();
+    }
+
+    private static string CreatePlanExecutionPrompt(
+        string originalRequest,
+        string approvedPlan,
+        IReadOnlyList<PlanAnswer> answers)
+    {
+        var builder = new StringBuilder();
+        builder.AppendLine("The user approved this plan. Execute it now in regular mode.");
+        builder.AppendLine();
+        builder.AppendLine("Original request:");
+        builder.AppendLine(originalRequest);
+        builder.AppendLine();
+
+        if (answers.Count > 0)
+        {
+            builder.AppendLine("Plan-mode answers:");
+            foreach (var answer in answers)
+            {
+                builder.AppendLine($"- Q: {answer.Question}");
+                builder.AppendLine($"  A: {answer.Answer}");
+            }
+
+            builder.AppendLine();
+        }
+
+        builder.AppendLine("Approved plan:");
+        builder.AppendLine(approvedPlan);
+        return builder.ToString();
+    }
+
+    private static string FormatPlanAnswers(IReadOnlyList<PlanAnswer> answers)
+    {
+        var builder = new StringBuilder();
+        builder.AppendLine("Plan-mode answers:");
+        foreach (var answer in answers)
+        {
+            builder.AppendLine($"- Q: {answer.Question}");
+            builder.AppendLine($"  A: {answer.Answer}");
+        }
+
+        return builder.ToString().TrimEnd();
     }
 
     private static List<ChatMessage> ToChatMessages(StoredConversationContext context, string input)
@@ -452,7 +759,10 @@ internal sealed class AgentLoop
     }
 
 #pragma warning disable OPENAI001, MAAI001
-    private static AIAgent CreateAgent(AgentLoopOptions options, DebugLogger debugLogger)
+    private static AIAgent CreateAgent(
+        AgentLoopOptions options,
+        DebugLogger debugLogger,
+        AgentModeTools modeTools)
     {
         var fileTools = new FileTools(options.RootDirectory);
         var bashTools = new BashTools(options.RootDirectory);
@@ -467,6 +777,11 @@ internal sealed class AgentLoop
 
         IList<AITool> tools = fileTools.CreateTools();
         foreach (var tool in bashTools.CreateTools())
+        {
+            tools.Add(tool);
+        }
+
+        foreach (var tool in modeTools.CreateMainAgentTools())
         {
             tools.Add(tool);
         }
@@ -506,6 +821,37 @@ internal sealed class AgentLoop
                 LogAndGuardToolInvocationAsync(permissionGuardrail, agent, context, next, cancellationToken))
             .Build();
     }
+
+    private static AIAgent CreatePlanningAgent(AgentLoopOptions options)
+    {
+        var fileTools = new FileTools(options.RootDirectory);
+        var permissionGuardrail = new ToolPermissionGuardrail([], PromptForToolApproval);
+
+        var agent = new OpenAIClient(options.ApiKey)
+            .GetResponsesClient()
+            .AsAIAgent(new ChatClientAgentOptions
+            {
+                Name = "SDD Coding Agent Plan Mode",
+                ChatOptions = new ChatOptions
+                {
+                    Instructions = PlanInstructions,
+                    Tools = fileTools.CreateReadOnlyTools()
+                }
+            }, model: options.Model);
+
+        return agent
+            .AsBuilder()
+            .Use((agent, context, next, cancellationToken) =>
+                LogAndGuardToolInvocationAsync(permissionGuardrail, agent, context, next, cancellationToken))
+            .Build();
+    }
+
+    private static IChatClient CreatePlanningChatClient(AgentLoopOptions options)
+    {
+        return new OpenAIClient(options.ApiKey)
+            .GetResponsesClient()
+            .AsIChatClient(options.Model);
+    }
 #pragma warning restore OPENAI001, MAAI001
 
     private static ToolApprovalResponse PromptForToolApproval(ToolPermissionRequest request)
@@ -542,12 +888,37 @@ internal sealed class AgentLoop
         }
     }
 
+    private static bool PromptForPlanApproval()
+    {
+        Console.WriteLine();
+        Console.Write("Accept plan and execute? [y]es / [n]o ");
+
+        if (Console.IsInputRedirected)
+        {
+            return IsYes(Console.ReadLine());
+        }
+
+        while (true)
+        {
+            var key = Console.ReadKey(intercept: true);
+            if (key.Key is ConsoleKey.Y)
+            {
+                Console.WriteLine("yes");
+                return true;
+            }
+
+            if (key.Key is ConsoleKey.N or ConsoleKey.Enter or ConsoleKey.Escape)
+            {
+                Console.WriteLine("no");
+                return false;
+            }
+        }
+    }
+
     private static ToolApprovalResponse ParseApprovalResponse(string? response)
     {
         response = response?.Trim();
-        if (response is not null &&
-            (response.Equals("y", StringComparison.OrdinalIgnoreCase) ||
-                response.Equals("yes", StringComparison.OrdinalIgnoreCase)))
+        if (IsYes(response))
         {
             return ToolApprovalResponse.Approved;
         }
@@ -558,6 +929,15 @@ internal sealed class AgentLoop
         }
 
         return ToolApprovalResponse.Denied;
+    }
+
+    private static bool IsYes(string? response)
+    {
+        response = response?.Trim();
+
+        return response is not null &&
+            (response.Equals("y", StringComparison.OrdinalIgnoreCase) ||
+                response.Equals("yes", StringComparison.OrdinalIgnoreCase));
     }
 
     private static string FormatArgument(object? value)

@@ -1,3 +1,4 @@
+using Microsoft.Extensions.AI;
 using Xunit;
 
 public sealed class FileToolsTests : IDisposable
@@ -102,6 +103,19 @@ public sealed class FileToolsTests : IDisposable
 
         Assert.Contains("needle", result);
         Assert.Contains(outsidePath, result);
+    }
+
+    [Fact]
+    public void CreateReadOnlyTools_ExcludesMutationTools()
+    {
+        var toolNames = _fileTools.CreateReadOnlyTools()
+            .Cast<AIFunction>()
+            .Select(tool => tool.Name)
+            .ToList();
+
+        Assert.Equal(
+            [nameof(FileTools.ListFiles), nameof(FileTools.ReadFile), nameof(FileTools.SearchFiles)],
+            toolNames);
     }
 
     public void Dispose()

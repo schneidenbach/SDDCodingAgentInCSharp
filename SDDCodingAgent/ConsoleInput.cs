@@ -1,39 +1,48 @@
 using System.Text;
 
+internal sealed record ConsoleInputResult(string? Text, bool IsPlanMode);
+
 internal static class ConsoleInput
 {
-    private const string Prompt = "> ";
-
     public static string? ReadLineWithSlashCommands(IReadOnlyList<SlashCommand> slashCommands)
     {
-        Console.Write(Prompt);
+        return ReadLineWithSlashCommands(slashCommands, isPlanMode: false).Text;
+    }
+
+    public static ConsoleInputResult ReadLineWithSlashCommands(
+        IReadOnlyList<SlashCommand> slashCommands,
+        bool isPlanMode)
+    {
+        Console.Write(GetPrompt(isPlanMode));
 
         if (Console.IsInputRedirected || Console.IsOutputRedirected)
         {
-            return Console.ReadLine();
+            return new ConsoleInputResult(Console.ReadLine(), isPlanMode);
         }
 
         try
         {
-            return ReadInteractiveLine(slashCommands);
+            return ReadInteractiveLine(slashCommands, isPlanMode);
         }
         catch (IOException)
         {
-            return Console.ReadLine();
+            return new ConsoleInputResult(Console.ReadLine(), isPlanMode);
         }
         catch (InvalidOperationException)
         {
-            return Console.ReadLine();
+            return new ConsoleInputResult(Console.ReadLine(), isPlanMode);
         }
     }
 
-    private static string ReadInteractiveLine(IReadOnlyList<SlashCommand> slashCommands)
+    private static ConsoleInputResult ReadInteractiveLine(
+        IReadOnlyList<SlashCommand> slashCommands,
+        bool isPlanMode)
     {
         var input = new StringBuilder();
         var inputTop = Console.CursorTop;
         var previousSuggestionLineCount = 0;
 
-        Render(input.ToString(), slashCommands, inputTop, ref previousSuggestionLineCount);
+        Render(input.ToString(), slashCommands, isPlanMode, inputTop, ref previousSuggestionLineCount);
 
         while (true)
         {
@@ -42,7 +51,14 @@ internal static class ConsoleInput
             {
                 ClearSuggestions(inputTop, previousSuggestionLineCount);
                 Console.SetCursorPosition(0, inputTop + 1);
-                return input.ToString();
+                return new ConsoleInputResult(input.ToString(), isPlanMode);
+            }
+
+            if (key.Key == ConsoleKey.Tab)
+            {
+                isPlanMode = !isPlanMode;
+                Render(input.ToString(), slashCommands, isPlanMode, inputTop, ref previousSuggestionLineCount);
+                continue;
             }
 
             if (key.Key == ConsoleKey.Backspace)
@@ -50,7 +66,7 @@ internal static class ConsoleInput
                 if (input.Length > 0)
                 {
                     input.Length--;
-                    Render(input.ToString(), slashCommands, inputTop, ref previousSuggestionLineCount);
+                    Render(input.ToString(), slashCommands, isPlanMode, inputTop, ref previousSuggestionLineCount);
                 }
 
                 continue;
@@ -59,7 +75,7 @@ internal static class ConsoleInput
             if (!char.IsControl(key.KeyChar))
             {
                 input.Append(key.KeyChar);
-                Render(input.ToString(), slashCommands, inputTop, ref previousSuggestionLineCount);
+                Render(input.ToString(), slashCommands, isPlanMode, inputTop, ref previousSuggestionLineCount);
             }
         }
     }
@@ -67,14 +83,16 @@ internal static class ConsoleInput
     private static void Render(
         string input,
         IReadOnlyList<SlashCommand> slashCommands,
+        bool isPlanMode,
         int inputTop,
         ref int previousSuggestionLineCount)
     {
+        var prompt = GetPrompt(isPlanMode);
         var suggestions = SlashCommands.GetSuggestions(input, slashCommands);
 
         Console.SetCursorPosition(0, inputTop);
         ClearCurrentLine();
-        Console.Write(Prompt);
+        Console.Write(prompt);
         Console.Write(input);
 
         var suggestionLineCount = suggestions.Count;
@@ -90,7 +108,12 @@ internal static class ConsoleInput
         }
 
         previousSuggestionLineCount = suggestionLineCount;
-        Console.SetCursorPosition(Prompt.Length + input.Length, inputTop);
+        Console.SetCursorPosition(prompt.Length + input.Length, inputTop);
+    }
+
+    private static string GetPrompt(bool isPlanMode)
+    {
+        return isPlanMode ? "plan> " : "> ";
     }
 
     private static void ClearSuggestions(int inputTop, int previousSuggestionLineCount)

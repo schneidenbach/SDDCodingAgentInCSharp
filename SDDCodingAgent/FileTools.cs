@@ -28,6 +28,16 @@ internal sealed class FileTools
         ];
     }
 
+    public IList<AITool> CreateReadOnlyTools()
+    {
+        return
+        [
+            CreateTool(nameof(ListFiles)),
+            CreateTool(nameof(ReadFile)),
+            CreateTool(nameof(SearchFiles))
+        ];
+    }
+
     [Description("Lists files and directories. Absolute paths are allowed; relative paths are resolved from the configured root directory.")]
     public string ListFiles(
         [Description("Directory or file path to list. Defaults to the configured root directory.")] string path = ".",
