@@ -42,14 +42,13 @@ internal sealed class AgentLoop
         var session = _currentSession ??= await _currentAgent.CreateSessionAsync();
 
         Console.WriteLine($"SDD Coding Agent ({_options.Model})");
-        Console.WriteLine("Type /exit to quit.");
+        Console.WriteLine("Type / for commands. Type /exit to quit.");
 
         while (true)
         {
             Console.WriteLine();
-            Console.Write("> ");
 
-            var input = Console.ReadLine();
+            var input = ConsoleInput.ReadLineWithSlashCommands(SlashCommands.All);
             if (ShouldExit(input))
             {
                 break;
@@ -59,6 +58,13 @@ internal sealed class AgentLoop
             {
                 continue;
             }
+
+            if (TryHandleSlashCommand(input))
+            {
+                continue;
+            }
+
+            session = _currentSession ??= await _currentAgent.CreateSessionAsync();
 
             Console.WriteLine();
             Console.Write("assistant: ");
@@ -72,6 +78,29 @@ internal sealed class AgentLoop
 
             Console.WriteLine();
         }
+    }
+
+    private bool TryHandleSlashCommand(string input)
+    {
+        if (!input.StartsWith("/", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (!SlashCommands.TryGet(input, out var command))
+        {
+            Console.WriteLine($"Unknown slash command: {input.Trim()}");
+            return true;
+        }
+
+        if (command.Action == SlashCommandAction.ClearContext)
+        {
+            _currentSession = null;
+            Console.WriteLine("Context cleared.");
+            return true;
+        }
+
+        return true;
     }
 
     private static bool ShouldExit(string? input)
