@@ -1,5 +1,19 @@
 bin/
 obj/
 /packages/
+
+# User-specific IDE files
+.idea/
+.vs/
+*.user
+*.suo
 riderModule.iml
 /_ReSharper.Caches/
+
+# Local secrets/config
+.env
+.env.*
+!.env.example
+
+# OS files
+.DS_Store
