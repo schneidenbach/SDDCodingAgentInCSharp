@@ -11,6 +11,7 @@ internal sealed class AgentLoop
 {
     private const string UserRole = "user";
     private const string AssistantRole = "assistant";
+    private const string CompactedSummaryPrefix = "Compacted prior conversation context:";
 
     private const string Instructions = """
     You are a pragmatic AI coding assistant running inside a C# demo harness.
@@ -27,14 +28,15 @@ internal sealed class AgentLoop
     dev servers, and watchers, call Bash with runInBackground=true, then use
     ReadBashProcess or StopBashProcess. Prefer file tools before Bash when a
     purpose-built file tool can do the job. The harness stores user and
-    assistant messages in local SQLite sessions, but you do not have memory
-    compression or skills yet. Be direct and honest about those limitations.
-    Prefer reading files before proposing code changes when repository context
-    matters.
+    assistant messages in local SQLite sessions and can compact older chat
+    history into a summary. Prefer reading files before proposing code changes
+    when repository context matters.
     """;
 
     private readonly AgentLoopOptions _options;
     private readonly SessionStore _sessionStore;
+    private readonly ChatCompactor _chatCompactor;
+    private readonly DebugLogger _debugLogger;
     private readonly AIAgent _currentAgent;
     private AgentSession? _currentSession;
     private long? _currentSessionId;
@@ -44,7 +46,9 @@ internal sealed class AgentLoop
     {
         _options = options;
         _sessionStore = new SessionStore(options.HarnessDirectory);
-        _currentAgent = CreateAgent(options);
+        _debugLogger = new DebugLogger();
+        _chatCompactor = new ChatCompactor(options.ApiKey, options.Model, _debugLogger);
+        _currentAgent = CreateAgent(options, _debugLogger);
     }
 
     public async Task RunConversationAsync()
@@ -69,26 +73,34 @@ internal sealed class AgentLoop
                 continue;
             }
 
-            if (TryHandleSlashCommand(input))
+            if (await TryHandleSlashCommandAsync(input))
             {
                 continue;
             }
 
             var sessionId = _currentSessionId ??= _sessionStore.CreateSession(CreateSessionTitle(input));
-            IReadOnlyList<StoredMessage> previousMessages = _currentSessionNeedsHydration
-                ? _sessionStore.GetMessages(sessionId)
-                : [];
+            var useExplicitContext = _currentSessionNeedsHydration || _debugLogger.IsEnabled;
+            var previousContext = useExplicitContext
+                ? _sessionStore.GetContextSinceLatestSummary(sessionId)
+                : new StoredConversationContext(null, []);
 
             _sessionStore.AddMessage(sessionId, UserRole, input);
 
-            var session = _currentSession ??= await _currentAgent.CreateSessionAsync();
+            var session = useExplicitContext
+                ? await _currentAgent.CreateSessionAsync()
+                : _currentSession ??= await _currentAgent.CreateSessionAsync();
+            if (useExplicitContext && !_debugLogger.IsEnabled)
+            {
+                _currentSession = session;
+            }
 
             Console.WriteLine();
+            LogMainAgentRequest(input, previousContext, useExplicitContext);
             Console.Write("assistant: ");
 
             var assistantResponse = new StringBuilder();
             var loggedHostedToolUpdates = new HashSet<string>(StringComparer.Ordinal);
-            await foreach (var update in RunAgentStreamingAsync(input, session, previousMessages))
+            await foreach (var update in RunAgentStreamingAsync(input, session, previousContext, useExplicitContext))
             {
                 LogHostedToolUpdates(update, loggedHostedToolUpdates);
                 Console.Write(update.Text);
@@ -105,7 +117,7 @@ internal sealed class AgentLoop
         }
     }
 
-    private bool TryHandleSlashCommand(string input)
+    private async Task<bool> TryHandleSlashCommandAsync(string input)
     {
         if (!input.StartsWith("/", StringComparison.Ordinal))
         {
@@ -128,6 +140,18 @@ internal sealed class AgentLoop
         if (command.Action == SlashCommandAction.ResumeSession)
         {
             ResumeSession(arguments);
+            return true;
+        }
+
+        if (command.Action == SlashCommandAction.CompactSession)
+        {
+            await CompactCurrentSessionAsync();
+            return true;
+        }
+
+        if (command.Action == SlashCommandAction.ToggleDebug)
+        {
+            ToggleDebug(arguments);
             return true;
         }
 
@@ -202,17 +226,67 @@ internal sealed class AgentLoop
         Console.WriteLine($"Resumed session {session.Id}: {session.Title}");
     }
 
+    private void ToggleDebug(string arguments)
+    {
+        var enabled = arguments.Trim() switch
+        {
+            "" => !_debugLogger.IsEnabled,
+            var value when value.Equals("on", StringComparison.OrdinalIgnoreCase) => true,
+            var value when value.Equals("off", StringComparison.OrdinalIgnoreCase) => false,
+            _ => (bool?)null
+        };
+
+        if (enabled is null)
+        {
+            Console.WriteLine("Usage: /debug [on|off]");
+            return;
+        }
+
+        _debugLogger.SetEnabled(enabled.Value);
+        _currentSession = null;
+        _currentSessionNeedsHydration = _currentSessionId is not null;
+
+        Console.WriteLine(_debugLogger.IsEnabled
+            ? "Debug logging enabled."
+            : "Debug logging disabled.");
+    }
+
+    private async Task CompactCurrentSessionAsync()
+    {
+        if (_currentSessionId is not { } sessionId)
+        {
+            Console.WriteLine("Nothing to compact yet.");
+            return;
+        }
+
+        var context = _sessionStore.GetContextSinceLatestSummary(sessionId);
+        if (context.Messages.Count == 0)
+        {
+            Console.WriteLine("Nothing new to compact.");
+            return;
+        }
+
+        Console.WriteLine("Compacting current session...");
+
+        var summary = await _chatCompactor.CompactAsync(context);
+        var throughMessageId = context.Messages[^1].Id;
+        var summaryId = _sessionStore.AddSummary(sessionId, throughMessageId, summary);
+
+        _currentSession = null;
+        _currentSessionNeedsHydration = true;
+
+        Console.WriteLine($"Compacted session {sessionId} through message {throughMessageId} into summary {summaryId}.");
+    }
+
     private async IAsyncEnumerable<AgentResponseUpdate> RunAgentStreamingAsync(
         string input,
         AgentSession session,
-        IReadOnlyList<StoredMessage> previousMessages)
+        StoredConversationContext previousContext,
+        bool useExplicitContext)
     {
-        if (_currentSessionNeedsHydration)
+        if (useExplicitContext)
         {
-            var messages = previousMessages
-                .Select(ToChatMessage)
-                .Append(new ChatMessage(ChatRole.User, input))
-                .ToList();
+            var messages = ToChatMessages(previousContext, input);
 
             await foreach (var update in _currentAgent.RunStreamingAsync(messages, session))
             {
@@ -227,6 +301,54 @@ internal sealed class AgentLoop
         {
             yield return update;
         }
+    }
+
+    private void LogMainAgentRequest(
+        string input,
+        StoredConversationContext previousContext,
+        bool useExplicitContext)
+    {
+        if (!_debugLogger.IsEnabled)
+        {
+            return;
+        }
+
+        var messages = new List<DebugMessage>
+        {
+            new("system", Instructions)
+        };
+
+        if (useExplicitContext)
+        {
+            messages.AddRange(ToChatMessages(previousContext, input).Select(ToDebugMessage));
+        }
+        else
+        {
+            messages.Add(new DebugMessage(UserRole, input));
+        }
+
+        _debugLogger.LogLlmRequest("main agent", _options.Model, messages);
+    }
+
+    private static List<ChatMessage> ToChatMessages(StoredConversationContext context, string input)
+    {
+        var messages = new List<ChatMessage>();
+        if (context.Summary is not null)
+        {
+            messages.Add(new ChatMessage(
+                ChatRole.User,
+                $"{CompactedSummaryPrefix}\n{context.Summary.Content}"));
+        }
+
+        messages.AddRange(context.Messages.Select(ToChatMessage));
+        messages.Add(new ChatMessage(ChatRole.User, input));
+
+        return messages;
+    }
+
+    private static DebugMessage ToDebugMessage(ChatMessage message)
+    {
+        return new DebugMessage(message.Role.Value, message.Text);
     }
 
     private static ChatMessage ToChatMessage(StoredMessage message)
@@ -315,11 +437,11 @@ internal sealed class AgentLoop
     }
 
 #pragma warning disable OPENAI001
-    private static AIAgent CreateAgent(AgentLoopOptions options)
+    private static AIAgent CreateAgent(AgentLoopOptions options, DebugLogger debugLogger)
     {
         var fileTools = new FileTools(options.RootDirectory);
         var bashTools = new BashTools(options.RootDirectory);
-        var bashJudge = new BashCommandJudge(options.ApiKey, options.Model, options.RootDirectory);
+        var bashJudge = new BashCommandJudge(options.ApiKey, options.Model, options.RootDirectory, debugLogger);
         var permissionGuardrail = new ToolPermissionGuardrail(
             [nameof(BashTools.Bash), nameof(FileTools.DeleteFile)],
             PromptForToolApproval,

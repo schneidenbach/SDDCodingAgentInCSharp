@@ -10,12 +10,14 @@ public sealed class SlashCommandsTests
         Assert.Contains(suggestions, command => command.Name == "/new");
         Assert.Contains(suggestions, command => command.Name == "/clear");
         Assert.Contains(suggestions, command => command.Name == "/resume");
+        Assert.Contains(suggestions, command => command.Name == "/compact");
+        Assert.Contains(suggestions, command => command.Name == "/debug");
     }
 
     [Fact]
     public void GetSuggestions_FiltersByPrefix()
     {
-        var suggestions = SlashCommands.GetSuggestions("/c");
+        var suggestions = SlashCommands.GetSuggestions("/cl");
 
         Assert.Single(suggestions);
         Assert.Equal("/clear", suggestions[0].Name);
@@ -55,5 +57,25 @@ public sealed class SlashCommandsTests
 
         Assert.Single(suggestions);
         Assert.Equal("/resume", suggestions[0].Name);
+    }
+
+    [Fact]
+    public void TryParse_MatchesCompactCommand()
+    {
+        var found = SlashCommands.TryParse("/compact", out var command, out var arguments);
+
+        Assert.True(found);
+        Assert.Equal(SlashCommandAction.CompactSession, command.Action);
+        Assert.Empty(arguments);
+    }
+
+    [Fact]
+    public void TryParse_MatchesDebugCommandWithArguments()
+    {
+        var found = SlashCommands.TryParse("/debug on", out var command, out var arguments);
+
+        Assert.True(found);
+        Assert.Equal(SlashCommandAction.ToggleDebug, command.Action);
+        Assert.Equal("on", arguments);
     }
 }

@@ -48,11 +48,15 @@ internal sealed class BashCommandJudge
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly ChatClient _chatClient;
+    private readonly DebugLogger _debugLogger;
+    private readonly string _model;
     private readonly string _rootDirectory;
 
-    public BashCommandJudge(string apiKey, string model, string rootDirectory)
+    public BashCommandJudge(string apiKey, string model, string rootDirectory, DebugLogger debugLogger)
     {
         _chatClient = new OpenAIClient(apiKey).GetChatClient(model);
+        _debugLogger = debugLogger;
+        _model = model;
         _rootDirectory = rootDirectory;
     }
 
@@ -60,10 +64,19 @@ internal sealed class BashCommandJudge
         ToolPermissionRequest request,
         CancellationToken cancellationToken)
     {
+        var userPrompt = CreateUserPrompt(request);
+        _debugLogger.LogLlmRequest(
+            "bash judge",
+            _model,
+            [
+                new DebugMessage("system", Instructions),
+                new DebugMessage("user", userPrompt)
+            ]);
+
         var completion = await _chatClient.CompleteChatAsync(
             [
                 new SystemChatMessage(Instructions),
-                new UserChatMessage(CreateUserPrompt(request))
+                new UserChatMessage(userPrompt)
             ],
             new ChatCompletionOptions
             {

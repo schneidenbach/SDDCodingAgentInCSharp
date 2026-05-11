@@ -15,6 +15,17 @@ internal sealed record StoredMessage(
     string Content,
     DateTimeOffset CreatedAt);
 
+internal sealed record StoredSummary(
+    long Id,
+    long SessionId,
+    long ThroughMessageId,
+    string Content,
+    DateTimeOffset CreatedAt);
+
+internal sealed record StoredConversationContext(
+    StoredSummary? Summary,
+    IReadOnlyList<StoredMessage> Messages);
+
 internal sealed class SessionStore
 {
     private const string DatabaseFileName = "sessions.sqlite";
@@ -56,6 +67,19 @@ internal sealed class SessionStore
 
             CREATE INDEX IF NOT EXISTS idx_messages_session_id_id
                 ON messages(session_id, id);
+
+            CREATE TABLE IF NOT EXISTS summaries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER NOT NULL,
+                through_message_id INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE,
+                FOREIGN KEY (through_message_id) REFERENCES messages(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_summaries_session_id_id
+                ON summaries(session_id, id);
             """;
         command.ExecuteNonQuery();
     }
@@ -87,7 +111,7 @@ internal sealed class SessionStore
         return id;
     }
 
-    public void AddMessage(long sessionId, string role, string content)
+    public long AddMessage(long sessionId, string role, string content)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(role);
 
@@ -108,6 +132,11 @@ internal sealed class SessionStore
         insertCommand.Parameters.AddWithValue("$createdAt", now);
         insertCommand.ExecuteNonQuery();
 
+        using var idCommand = connection.CreateCommand();
+        idCommand.Transaction = transaction;
+        idCommand.CommandText = "SELECT last_insert_rowid();";
+        var id = (long)(idCommand.ExecuteScalar() ?? throw new InvalidOperationException("SQLite did not return a message id."));
+
         using var updateCommand = connection.CreateCommand();
         updateCommand.Transaction = transaction;
         updateCommand.CommandText = """
@@ -120,6 +149,48 @@ internal sealed class SessionStore
         updateCommand.ExecuteNonQuery();
 
         transaction.Commit();
+        return id;
+    }
+
+    public long AddSummary(long sessionId, long throughMessageId, string content)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(content);
+
+        var now = FormatTimestamp(DateTimeOffset.UtcNow);
+
+        using var connection = OpenConnection();
+        using var transaction = connection.BeginTransaction();
+
+        using var insertCommand = connection.CreateCommand();
+        insertCommand.Transaction = transaction;
+        insertCommand.CommandText = """
+            INSERT INTO summaries (session_id, through_message_id, content, created_at)
+            VALUES ($sessionId, $throughMessageId, $content, $createdAt);
+            """;
+        insertCommand.Parameters.AddWithValue("$sessionId", sessionId);
+        insertCommand.Parameters.AddWithValue("$throughMessageId", throughMessageId);
+        insertCommand.Parameters.AddWithValue("$content", content);
+        insertCommand.Parameters.AddWithValue("$createdAt", now);
+        insertCommand.ExecuteNonQuery();
+
+        using var idCommand = connection.CreateCommand();
+        idCommand.Transaction = transaction;
+        idCommand.CommandText = "SELECT last_insert_rowid();";
+        var id = (long)(idCommand.ExecuteScalar() ?? throw new InvalidOperationException("SQLite did not return a summary id."));
+
+        using var updateCommand = connection.CreateCommand();
+        updateCommand.Transaction = transaction;
+        updateCommand.CommandText = """
+            UPDATE sessions
+            SET updated_at = $updatedAt
+            WHERE id = $sessionId;
+            """;
+        updateCommand.Parameters.AddWithValue("$updatedAt", now);
+        updateCommand.Parameters.AddWithValue("$sessionId", sessionId);
+        updateCommand.ExecuteNonQuery();
+
+        transaction.Commit();
+        return id;
     }
 
     public StoredSession? GetSession(long sessionId)
@@ -184,15 +255,25 @@ internal sealed class SessionStore
         var messages = new List<StoredMessage>();
         while (reader.Read())
         {
-            messages.Add(new StoredMessage(
-                reader.GetInt64(0),
-                reader.GetInt64(1),
-                reader.GetString(2),
-                reader.GetString(3),
-                ParseTimestamp(reader.GetString(4))));
+            messages.Add(ReadMessage(reader));
         }
 
         return messages;
+    }
+
+    public StoredSummary? GetLatestSummary(long sessionId)
+    {
+        using var connection = OpenConnection();
+        return GetLatestSummary(connection, sessionId);
+    }
+
+    public StoredConversationContext GetContextSinceLatestSummary(long sessionId)
+    {
+        using var connection = OpenConnection();
+        var summary = GetLatestSummary(connection, sessionId);
+        var messages = GetMessagesAfter(connection, sessionId, summary?.ThroughMessageId ?? 0);
+
+        return new StoredConversationContext(summary, messages);
     }
 
     private SqliteConnection OpenConnection()
@@ -220,6 +301,67 @@ internal sealed class SessionStore
             ParseTimestamp(reader.GetString(2)),
             ParseTimestamp(reader.GetString(3)),
             checked((int)reader.GetInt64(4)));
+    }
+
+    private static StoredSummary? GetLatestSummary(SqliteConnection connection, long sessionId)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT id, session_id, through_message_id, content, created_at
+            FROM summaries
+            WHERE session_id = $sessionId
+            ORDER BY id DESC
+            LIMIT 1;
+            """;
+        command.Parameters.AddWithValue("$sessionId", sessionId);
+
+        using var reader = command.ExecuteReader();
+        return reader.Read() ? ReadSummary(reader) : null;
+    }
+
+    private static IReadOnlyList<StoredMessage> GetMessagesAfter(
+        SqliteConnection connection,
+        long sessionId,
+        long messageId)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT id, session_id, role, content, created_at
+            FROM messages
+            WHERE session_id = $sessionId AND id > $messageId
+            ORDER BY id;
+            """;
+        command.Parameters.AddWithValue("$sessionId", sessionId);
+        command.Parameters.AddWithValue("$messageId", messageId);
+
+        using var reader = command.ExecuteReader();
+        var messages = new List<StoredMessage>();
+        while (reader.Read())
+        {
+            messages.Add(ReadMessage(reader));
+        }
+
+        return messages;
+    }
+
+    private static StoredMessage ReadMessage(SqliteDataReader reader)
+    {
+        return new StoredMessage(
+            reader.GetInt64(0),
+            reader.GetInt64(1),
+            reader.GetString(2),
+            reader.GetString(3),
+            ParseTimestamp(reader.GetString(4)));
+    }
+
+    private static StoredSummary ReadSummary(SqliteDataReader reader)
+    {
+        return new StoredSummary(
+            reader.GetInt64(0),
+            reader.GetInt64(1),
+            reader.GetInt64(2),
+            reader.GetString(3),
+            ParseTimestamp(reader.GetString(4)));
     }
 
     private static string FormatTimestamp(DateTimeOffset value)

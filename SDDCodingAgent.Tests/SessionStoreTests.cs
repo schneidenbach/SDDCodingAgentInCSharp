@@ -45,19 +45,21 @@ public sealed class SessionStoreTests : IDisposable
         var store = CreateInitializedStore();
         var sessionId = store.CreateSession("Test session");
 
-        store.AddMessage(sessionId, "user", "hello");
-        store.AddMessage(sessionId, "assistant", "hi");
+        var firstMessageId = store.AddMessage(sessionId, "user", "hello");
+        var secondMessageId = store.AddMessage(sessionId, "assistant", "hi");
 
         var messages = store.GetMessages(sessionId);
         Assert.Collection(
             messages,
             message =>
             {
+                Assert.Equal(firstMessageId, message.Id);
                 Assert.Equal("user", message.Role);
                 Assert.Equal("hello", message.Content);
             },
             message =>
             {
+                Assert.Equal(secondMessageId, message.Id);
                 Assert.Equal("assistant", message.Role);
                 Assert.Equal("hi", message.Content);
             });
@@ -92,6 +94,58 @@ public sealed class SessionStoreTests : IDisposable
         var session = store.GetSession(123);
 
         Assert.Null(session);
+    }
+
+    [Fact]
+    public void GetContextSinceLatestSummary_ReturnsAllMessagesWhenNoSummaryExists()
+    {
+        var store = CreateInitializedStore();
+        var sessionId = store.CreateSession("Test session");
+        store.AddMessage(sessionId, "user", "hello");
+        store.AddMessage(sessionId, "assistant", "hi");
+
+        var context = store.GetContextSinceLatestSummary(sessionId);
+
+        Assert.Null(context.Summary);
+        Assert.Equal(new[] { "hello", "hi" }, context.Messages.Select(message => message.Content));
+    }
+
+    [Fact]
+    public void GetContextSinceLatestSummary_ReturnsLatestSummaryAndMessagesAfterIt()
+    {
+        var store = CreateInitializedStore();
+        var sessionId = store.CreateSession("Test session");
+        var firstMessageId = store.AddMessage(sessionId, "user", "old request");
+        store.AddSummary(sessionId, firstMessageId, "old summary");
+        store.AddMessage(sessionId, "assistant", "new response");
+
+        var context = store.GetContextSinceLatestSummary(sessionId);
+
+        Assert.NotNull(context.Summary);
+        Assert.Equal("old summary", context.Summary.Content);
+        Assert.Equal(firstMessageId, context.Summary.ThroughMessageId);
+        Assert.Single(context.Messages);
+        Assert.Equal("new response", context.Messages[0].Content);
+    }
+
+    [Fact]
+    public void GetContextSinceLatestSummary_UsesNewestSummaryWhenMultipleExist()
+    {
+        var store = CreateInitializedStore();
+        var sessionId = store.CreateSession("Test session");
+        var firstMessageId = store.AddMessage(sessionId, "user", "old request");
+        store.AddSummary(sessionId, firstMessageId, "first summary");
+        var secondMessageId = store.AddMessage(sessionId, "assistant", "new response");
+        store.AddSummary(sessionId, secondMessageId, "second summary");
+        store.AddMessage(sessionId, "user", "after second");
+
+        var context = store.GetContextSinceLatestSummary(sessionId);
+
+        Assert.NotNull(context.Summary);
+        Assert.Equal("second summary", context.Summary.Content);
+        Assert.Equal(secondMessageId, context.Summary.ThroughMessageId);
+        Assert.Single(context.Messages);
+        Assert.Equal("after second", context.Messages[0].Content);
     }
 
     private SessionStore CreateInitializedStore()
