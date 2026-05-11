@@ -5,7 +5,12 @@ using OpenAI.Responses;
 using System.Text;
 using System.Text.Json;
 
-internal sealed record AgentLoopOptions(string ApiKey, string Model, string RootDirectory, string HarnessDirectory);
+internal sealed record AgentLoopOptions(
+    string ApiKey,
+    string Model,
+    string RootDirectory,
+    string HarnessDirectory,
+    string? SkillsDirectory);
 
 internal sealed class AgentLoop
 {
@@ -57,6 +62,9 @@ internal sealed class AgentLoop
 
         Console.WriteLine($"SDD Coding Agent ({_options.Model})");
         Console.WriteLine("Type / for commands. Type /exit to quit.");
+        Console.WriteLine(_options.SkillsDirectory is null
+            ? "Skills: none"
+            : $"Skills: {_options.SkillsDirectory}");
 
         while (true)
         {
@@ -405,7 +413,9 @@ internal sealed class AgentLoop
         CancellationToken cancellationToken)
     {
         Console.WriteLine();
-        Console.WriteLine($"[tool] {context.Function.Name}");
+        Console.WriteLine(IsSkillFunction(context.Function.Name)
+            ? $"[skill] {context.Function.Name}"
+            : $"[tool] {context.Function.Name}");
 
         foreach (var argument in context.Arguments)
         {
@@ -413,6 +423,11 @@ internal sealed class AgentLoop
         }
 
         return await permissionGuardrail.InvokeAsync(context, next, cancellationToken);
+    }
+
+    private static bool IsSkillFunction(string functionName)
+    {
+        return functionName is "load_skill" or "read_skill_resource" or "run_skill_script";
     }
 
     private static void LogHostedToolUpdates(AgentResponseUpdate update, ISet<string> loggedUpdates)
@@ -436,7 +451,7 @@ internal sealed class AgentLoop
         }
     }
 
-#pragma warning disable OPENAI001
+#pragma warning disable OPENAI001, MAAI001
     private static AIAgent CreateAgent(AgentLoopOptions options, DebugLogger debugLogger)
     {
         var fileTools = new FileTools(options.RootDirectory);
@@ -457,14 +472,33 @@ internal sealed class AgentLoop
         }
 
         tools.Add(new HostedWebSearchTool());
+        var contextProviders = new List<AIContextProvider>();
+        if (options.SkillsDirectory is not null)
+        {
+            contextProviders.Add(new AgentSkillsProvider(
+                options.SkillsDirectory,
+                fileOptions: new AgentFileSkillsSourceOptions
+                {
+                    ScriptDirectories = []
+                },
+                options: new AgentSkillsProviderOptions
+                {
+                    DisableCaching = true
+                }));
+        }
 
         var agent = new OpenAIClient(options.ApiKey)
             .GetResponsesClient()
-            .AsAIAgent(
-                model: options.Model,
-                instructions: Instructions,
-                name: "SDD Coding Agent",
-                tools: tools);
+            .AsAIAgent(new ChatClientAgentOptions
+            {
+                Name = "SDD Coding Agent",
+                ChatOptions = new ChatOptions
+                {
+                    Instructions = Instructions,
+                    Tools = tools
+                },
+                AIContextProviders = contextProviders
+            }, model: options.Model);
 
         return agent
             .AsBuilder()
@@ -472,7 +506,7 @@ internal sealed class AgentLoop
                 LogAndGuardToolInvocationAsync(permissionGuardrail, agent, context, next, cancellationToken))
             .Build();
     }
-#pragma warning restore OPENAI001
+#pragma warning restore OPENAI001, MAAI001
 
     private static ToolApprovalResponse PromptForToolApproval(ToolPermissionRequest request)
     {
