@@ -92,6 +92,18 @@ public sealed class FileToolsTests : IDisposable
         Assert.True(File.Exists(outsidePath));
     }
 
+    [Fact]
+    public void SearchFiles_AllowsAbsolutePathOutsideMutationRoot()
+    {
+        var outsidePath = Path.Combine(_tempRoot, "outside.txt");
+        File.WriteAllText(outsidePath, "find this needle");
+
+        var result = _fileTools.SearchFiles("needle", outsidePath);
+
+        Assert.Contains("needle", result);
+        Assert.Contains(outsidePath, result);
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_tempRoot))

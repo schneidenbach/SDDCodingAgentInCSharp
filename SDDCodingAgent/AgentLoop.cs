@@ -11,9 +11,11 @@ internal sealed class AgentLoop
     private const string Instructions = """
     You are a pragmatic AI coding assistant running inside a C# demo harness.
 
-    You have file tools: ListFiles, ReadFile, WriteFile, DeleteFile, and EditFile.
-    ListFiles and ReadFile can inspect any path the process can access. WriteFile,
-    DeleteFile, and EditFile are constrained to the configured root directory.
+    You have file tools: ListFiles, ReadFile, SearchFiles, WriteFile, DeleteFile,
+    and EditFile. ListFiles, ReadFile, and SearchFiles can inspect any path the
+    process can access. WriteFile, DeleteFile, and EditFile are constrained to the
+    configured root directory. You also have hosted web search for current
+    information and documentation.
     For large files, call ReadFile with startLine and lineCount to inspect sections.
 
     You do not have bash, approvals, memory compression, or skills yet. Be direct
@@ -57,8 +59,10 @@ internal sealed class AgentLoop
             Console.WriteLine();
             Console.Write("assistant: ");
 
+            var loggedHostedToolUpdates = new HashSet<string>(StringComparer.Ordinal);
             await foreach (var update in _currentAgent.RunStreamingAsync(input, session))
             {
+                LogHostedToolUpdates(update, loggedHostedToolUpdates);
                 Console.Write(update.Text);
             }
 
@@ -90,11 +94,33 @@ internal sealed class AgentLoop
         return await next(context, cancellationToken);
     }
 
+    private static void LogHostedToolUpdates(AgentResponseUpdate update, ISet<string> loggedUpdates)
+    {
+        foreach (var content in update.Contents)
+        {
+            if (content is WebSearchToolCallContent webSearchCall)
+            {
+                var queries = webSearchCall.Queries is null
+                    ? string.Empty
+                    : string.Join(", ", webSearchCall.Queries);
+                var key = $"web_search:{webSearchCall.CallId}:{queries}";
+
+                if (loggedUpdates.Add(key))
+                {
+                    Console.WriteLine();
+                    Console.WriteLine("[tool] HostedWebSearch");
+                    Console.WriteLine($"       queries: {FormatArgument(string.IsNullOrWhiteSpace(queries) ? "(not available)" : queries)}");
+                }
+            }
+        }
+    }
+
 #pragma warning disable OPENAI001
     private static AIAgent CreateAgent(AgentLoopOptions options)
     {
         var fileTools = new FileTools(options.RootDirectory);
         IList<AITool> tools = fileTools.CreateTools();
+        tools.Add(new HostedWebSearchTool());
 
         var agent = new OpenAIClient(options.ApiKey)
             .GetResponsesClient()
