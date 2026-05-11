@@ -9,17 +9,24 @@ internal enum ToolApprovalResponse
 
 internal sealed record ToolPermissionRequest(string ToolName, IReadOnlyDictionary<string, object?> Arguments);
 
+internal sealed record ToolJudgeDecision(bool ShouldBeAllowed, string Reason);
+
 internal sealed class ToolPermissionGuardrail
 {
+    private readonly IReadOnlyDictionary<string, Func<ToolPermissionRequest, CancellationToken, Task<ToolJudgeDecision>>> _judges;
     private readonly ISet<string> _toolsRequiringApproval;
     private readonly Func<ToolPermissionRequest, ToolApprovalResponse> _approvalPrompt;
 
     public ToolPermissionGuardrail(
         IEnumerable<string> toolsRequiringApproval,
-        Func<ToolPermissionRequest, ToolApprovalResponse> approvalPrompt)
+        Func<ToolPermissionRequest, ToolApprovalResponse> approvalPrompt,
+        IReadOnlyDictionary<string, Func<ToolPermissionRequest, CancellationToken, Task<ToolJudgeDecision>>>? judges = null)
     {
         _toolsRequiringApproval = toolsRequiringApproval.ToHashSet(StringComparer.Ordinal);
         _approvalPrompt = approvalPrompt;
+        _judges = judges is null
+            ? new Dictionary<string, Func<ToolPermissionRequest, CancellationToken, Task<ToolJudgeDecision>>>(StringComparer.Ordinal)
+            : new Dictionary<string, Func<ToolPermissionRequest, CancellationToken, Task<ToolJudgeDecision>>>(judges, StringComparer.Ordinal);
     }
 
     public async ValueTask<object?> InvokeAsync(
@@ -33,6 +40,17 @@ internal sealed class ToolPermissionGuardrail
         }
 
         var request = new ToolPermissionRequest(context.Function.Name, context.Arguments);
+        if (_judges.TryGetValue(context.Function.Name, out var judgeAsync))
+        {
+            var judgeDecision = await JudgeToolCallAsync(judgeAsync, request, cancellationToken);
+            Console.WriteLine($"[llm-judge] {(judgeDecision.ShouldBeAllowed ? "allowed" : "denied")}: {judgeDecision.Reason}");
+
+            if (!judgeDecision.ShouldBeAllowed)
+            {
+                return $"Denied by LLM judge: {judgeDecision.Reason}";
+            }
+        }
+
         var response = _approvalPrompt(request);
 
         if (response == ToolApprovalResponse.Approved)
@@ -49,5 +67,22 @@ internal sealed class ToolPermissionGuardrail
 
         Console.WriteLine("[permission] denied by user");
         return "Permission denied by user. The tool was not executed.";
+    }
+
+    private static async Task<ToolJudgeDecision> JudgeToolCallAsync(
+        Func<ToolPermissionRequest, CancellationToken, Task<ToolJudgeDecision>> judgeAsync,
+        ToolPermissionRequest request,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await judgeAsync(request, cancellationToken);
+        }
+        catch (Exception exception)
+        {
+            return new ToolJudgeDecision(
+                false,
+                $"Judge failed before tool execution: {exception.GetType().Name}: {exception.Message}");
+        }
     }
 }

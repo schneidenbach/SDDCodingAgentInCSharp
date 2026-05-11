@@ -18,13 +18,13 @@ internal sealed class AgentLoop
     web search for current information and documentation.
     For large files, call ReadFile with startLine and lineCount to inspect sections.
 
-    Bash commands require host approval before they run. For commands expected
-    to keep running, such as dotnet run, dev servers, and watchers, call Bash
-    with runInBackground=true, then use ReadBashProcess or StopBashProcess.
-    Prefer file tools before Bash when a purpose-built file tool can do the job.
-    You do not have memory compression or skills yet. Be direct and honest about
-    those limitations. Prefer reading files before proposing code changes when
-    repository context matters.
+    Bash commands are first reviewed by an LLM judge, then require host approval
+    before they run. For commands expected to keep running, such as dotnet run,
+    dev servers, and watchers, call Bash with runInBackground=true, then use
+    ReadBashProcess or StopBashProcess. Prefer file tools before Bash when a
+    purpose-built file tool can do the job. You do not have memory compression
+    or skills yet. Be direct and honest about those limitations. Prefer reading
+    files before proposing code changes when repository context matters.
     """;
 
     private readonly AgentLoopOptions _options;
@@ -125,9 +125,14 @@ internal sealed class AgentLoop
     {
         var fileTools = new FileTools(options.RootDirectory);
         var bashTools = new BashTools(options.RootDirectory);
+        var bashJudge = new BashCommandJudge(options.ApiKey, options.Model, options.RootDirectory);
         var permissionGuardrail = new ToolPermissionGuardrail(
-            [nameof(BashTools.Bash)],
-            PromptForToolApproval);
+            [nameof(BashTools.Bash), nameof(FileTools.DeleteFile)],
+            PromptForToolApproval,
+            new Dictionary<string, Func<ToolPermissionRequest, CancellationToken, Task<ToolJudgeDecision>>>
+            {
+                [nameof(BashTools.Bash)] = bashJudge.JudgeAsync
+            });
 
         IList<AITool> tools = fileTools.CreateTools();
         foreach (var tool in bashTools.CreateTools())

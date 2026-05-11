@@ -66,6 +66,62 @@ public sealed class ToolPermissionGuardrailTests
         Assert.Contains("Tool call cancelled by user", Assert.IsType<string>(result));
     }
 
+    [Fact]
+    public async Task InvokeAsync_DoesNotPromptOrExecuteWhenJudgeDenies()
+    {
+        var promptWasCalled = false;
+        var executed = false;
+        var guardrail = new ToolPermissionGuardrail(
+            [nameof(BashTools.Bash)],
+            _ =>
+            {
+                promptWasCalled = true;
+                return ToolApprovalResponse.Approved;
+            },
+            CreateJudges(false, "Too risky."));
+
+        var result = await guardrail.InvokeAsync(
+            CreateBashContext(),
+            (_, _) =>
+            {
+                executed = true;
+                return ValueTask.FromResult<object?>("executed");
+            },
+            CancellationToken.None);
+
+        Assert.False(promptWasCalled);
+        Assert.False(executed);
+        Assert.Equal("Denied by LLM judge: Too risky.", result);
+    }
+
+    [Fact]
+    public async Task InvokeAsync_PromptsWhenJudgeAllows()
+    {
+        var promptWasCalled = false;
+        var executed = false;
+        var guardrail = new ToolPermissionGuardrail(
+            [nameof(BashTools.Bash)],
+            _ =>
+            {
+                promptWasCalled = true;
+                return ToolApprovalResponse.Approved;
+            },
+            CreateJudges(true, "Looks safe."));
+
+        var result = await guardrail.InvokeAsync(
+            CreateBashContext(),
+            (_, _) =>
+            {
+                executed = true;
+                return ValueTask.FromResult<object?>("executed");
+            },
+            CancellationToken.None);
+
+        Assert.True(promptWasCalled);
+        Assert.True(executed);
+        Assert.Equal("executed", result);
+    }
+
     private static FunctionInvocationContext CreateBashContext()
     {
         return new FunctionInvocationContext
@@ -77,6 +133,16 @@ public sealed class ToolPermissionGuardrailTests
             {
                 ["command"] = "pwd"
             })
+        };
+    }
+
+    private static Dictionary<string, Func<ToolPermissionRequest, CancellationToken, Task<ToolJudgeDecision>>> CreateJudges(
+        bool shouldBeAllowed,
+        string reason)
+    {
+        return new Dictionary<string, Func<ToolPermissionRequest, CancellationToken, Task<ToolJudgeDecision>>>
+        {
+            [nameof(BashTools.Bash)] = (_, _) => Task.FromResult(new ToolJudgeDecision(shouldBeAllowed, reason))
         };
     }
 }
