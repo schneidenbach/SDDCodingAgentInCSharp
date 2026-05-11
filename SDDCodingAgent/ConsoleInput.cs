@@ -70,11 +70,7 @@ internal static class ConsoleInput
         int inputTop,
         ref int previousSuggestionLineCount)
     {
-        var suggestions = input.StartsWith("/", StringComparison.Ordinal)
-            ? slashCommands
-                .Where(command => command.Name.StartsWith(input, StringComparison.OrdinalIgnoreCase))
-                .ToList()
-            : [];
+        var suggestions = SlashCommands.GetSuggestions(input, slashCommands);
 
         Console.SetCursorPosition(0, inputTop);
         ClearCurrentLine();

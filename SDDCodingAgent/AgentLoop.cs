@@ -2,12 +2,16 @@ using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 using OpenAI;
 using OpenAI.Responses;
+using System.Text;
 using System.Text.Json;
 
-internal sealed record AgentLoopOptions(string ApiKey, string Model, string RootDirectory);
+internal sealed record AgentLoopOptions(string ApiKey, string Model, string RootDirectory, string HarnessDirectory);
 
 internal sealed class AgentLoop
 {
+    private const string UserRole = "user";
+    private const string AssistantRole = "assistant";
+
     private const string Instructions = """
     You are a pragmatic AI coding assistant running inside a C# demo harness.
 
@@ -22,24 +26,30 @@ internal sealed class AgentLoop
     before they run. For commands expected to keep running, such as dotnet run,
     dev servers, and watchers, call Bash with runInBackground=true, then use
     ReadBashProcess or StopBashProcess. Prefer file tools before Bash when a
-    purpose-built file tool can do the job. You do not have memory compression
-    or skills yet. Be direct and honest about those limitations. Prefer reading
-    files before proposing code changes when repository context matters.
+    purpose-built file tool can do the job. The harness stores user and
+    assistant messages in local SQLite sessions, but you do not have memory
+    compression or skills yet. Be direct and honest about those limitations.
+    Prefer reading files before proposing code changes when repository context
+    matters.
     """;
 
     private readonly AgentLoopOptions _options;
+    private readonly SessionStore _sessionStore;
     private readonly AIAgent _currentAgent;
     private AgentSession? _currentSession;
+    private long? _currentSessionId;
+    private bool _currentSessionNeedsHydration;
 
     public AgentLoop(AgentLoopOptions options)
     {
         _options = options;
+        _sessionStore = new SessionStore(options.HarnessDirectory);
         _currentAgent = CreateAgent(options);
     }
 
     public async Task RunConversationAsync()
     {
-        var session = _currentSession ??= await _currentAgent.CreateSessionAsync();
+        _sessionStore.Initialize();
 
         Console.WriteLine($"SDD Coding Agent ({_options.Model})");
         Console.WriteLine("Type / for commands. Type /exit to quit.");
@@ -64,19 +74,34 @@ internal sealed class AgentLoop
                 continue;
             }
 
-            session = _currentSession ??= await _currentAgent.CreateSessionAsync();
+            var sessionId = _currentSessionId ??= _sessionStore.CreateSession(CreateSessionTitle(input));
+            IReadOnlyList<StoredMessage> previousMessages = _currentSessionNeedsHydration
+                ? _sessionStore.GetMessages(sessionId)
+                : [];
+
+            _sessionStore.AddMessage(sessionId, UserRole, input);
+
+            var session = _currentSession ??= await _currentAgent.CreateSessionAsync();
 
             Console.WriteLine();
             Console.Write("assistant: ");
 
+            var assistantResponse = new StringBuilder();
             var loggedHostedToolUpdates = new HashSet<string>(StringComparer.Ordinal);
-            await foreach (var update in _currentAgent.RunStreamingAsync(input, session))
+            await foreach (var update in RunAgentStreamingAsync(input, session, previousMessages))
             {
                 LogHostedToolUpdates(update, loggedHostedToolUpdates);
                 Console.Write(update.Text);
+                assistantResponse.Append(update.Text);
             }
 
             Console.WriteLine();
+
+            var assistantText = assistantResponse.ToString();
+            if (!string.IsNullOrWhiteSpace(assistantText))
+            {
+                _sessionStore.AddMessage(sessionId, AssistantRole, assistantText);
+            }
         }
     }
 
@@ -87,7 +112,7 @@ internal sealed class AgentLoop
             return false;
         }
 
-        if (!SlashCommands.TryGet(input, out var command))
+        if (!SlashCommands.TryParse(input, out var command, out var arguments))
         {
             Console.WriteLine($"Unknown slash command: {input.Trim()}");
             return true;
@@ -95,12 +120,133 @@ internal sealed class AgentLoop
 
         if (command.Action == SlashCommandAction.ClearContext)
         {
-            _currentSession = null;
+            ClearCurrentContext();
             Console.WriteLine("Context cleared.");
             return true;
         }
 
+        if (command.Action == SlashCommandAction.ResumeSession)
+        {
+            ResumeSession(arguments);
+            return true;
+        }
+
         return true;
+    }
+
+    private void ClearCurrentContext()
+    {
+        _currentSession = null;
+        _currentSessionId = null;
+        _currentSessionNeedsHydration = false;
+    }
+
+    private void ResumeSession(string arguments)
+    {
+        if (!string.IsNullOrWhiteSpace(arguments))
+        {
+            if (!long.TryParse(arguments, out var sessionId))
+            {
+                Console.WriteLine("Usage: /resume [session-id]");
+                return;
+            }
+
+            ResumeSessionById(sessionId);
+            return;
+        }
+
+        var sessions = _sessionStore.ListSessions();
+        if (sessions.Count == 0)
+        {
+            Console.WriteLine("No saved sessions.");
+            return;
+        }
+
+        Console.WriteLine("Recent sessions:");
+        foreach (var session in sessions)
+        {
+            Console.WriteLine(
+                $"  {session.Id,4}  {FormatTimestampForDisplay(session.UpdatedAt)}  {session.MessageCount,3} msg  {session.Title}");
+        }
+
+        Console.Write("Enter session id to resume, or press Enter to cancel: ");
+        var selection = Console.ReadLine();
+        if (string.IsNullOrWhiteSpace(selection))
+        {
+            Console.WriteLine("Resume cancelled.");
+            return;
+        }
+
+        if (!long.TryParse(selection.Trim(), out var selectedSessionId))
+        {
+            Console.WriteLine("Invalid session id.");
+            return;
+        }
+
+        ResumeSessionById(selectedSessionId);
+    }
+
+    private void ResumeSessionById(long sessionId)
+    {
+        var session = _sessionStore.GetSession(sessionId);
+        if (session is null)
+        {
+            Console.WriteLine($"No saved session with id {sessionId}.");
+            return;
+        }
+
+        _currentSession = null;
+        _currentSessionId = session.Id;
+        _currentSessionNeedsHydration = true;
+
+        Console.WriteLine($"Resumed session {session.Id}: {session.Title}");
+    }
+
+    private async IAsyncEnumerable<AgentResponseUpdate> RunAgentStreamingAsync(
+        string input,
+        AgentSession session,
+        IReadOnlyList<StoredMessage> previousMessages)
+    {
+        if (_currentSessionNeedsHydration)
+        {
+            var messages = previousMessages
+                .Select(ToChatMessage)
+                .Append(new ChatMessage(ChatRole.User, input))
+                .ToList();
+
+            await foreach (var update in _currentAgent.RunStreamingAsync(messages, session))
+            {
+                yield return update;
+            }
+
+            _currentSessionNeedsHydration = false;
+            yield break;
+        }
+
+        await foreach (var update in _currentAgent.RunStreamingAsync(input, session))
+        {
+            yield return update;
+        }
+    }
+
+    private static ChatMessage ToChatMessage(StoredMessage message)
+    {
+        return new ChatMessage(ToChatRole(message.Role), message.Content);
+    }
+
+    private static ChatRole ToChatRole(string role)
+    {
+        if (role.Equals(UserRole, StringComparison.OrdinalIgnoreCase))
+        {
+            return ChatRole.User;
+        }
+
+        if (role.Equals(AssistantRole, StringComparison.OrdinalIgnoreCase))
+        {
+            return ChatRole.Assistant;
+        }
+
+        return new ChatRole(role);
     }
 
     private static bool ShouldExit(string? input)
@@ -108,6 +254,25 @@ internal sealed class AgentLoop
         return input is null ||
             input.Equals("/exit", StringComparison.OrdinalIgnoreCase) ||
             input.Equals("/quit", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string CreateSessionTitle(string input)
+    {
+        var title = string.Join(' ', input.Split([' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries));
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return "Untitled session";
+        }
+
+        const int maxLength = 64;
+        return title.Length <= maxLength
+            ? title
+            : $"{title[..maxLength].TrimEnd()}...";
+    }
+
+    private static string FormatTimestampForDisplay(DateTimeOffset value)
+    {
+        return value.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
     }
 
     private static async ValueTask<object?> LogAndGuardToolInvocationAsync(

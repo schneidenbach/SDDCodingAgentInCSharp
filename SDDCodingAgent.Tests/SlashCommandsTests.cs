@@ -9,6 +9,7 @@ public sealed class SlashCommandsTests
 
         Assert.Contains(suggestions, command => command.Name == "/new");
         Assert.Contains(suggestions, command => command.Name == "/clear");
+        Assert.Contains(suggestions, command => command.Name == "/resume");
     }
 
     [Fact]
@@ -35,5 +36,24 @@ public sealed class SlashCommandsTests
         var found = SlashCommands.TryGet("/nope", out _);
 
         Assert.False(found);
+    }
+
+    [Fact]
+    public void TryParse_ReturnsCommandAndArguments()
+    {
+        var found = SlashCommands.TryParse("/resume 42", out var command, out var arguments);
+
+        Assert.True(found);
+        Assert.Equal(SlashCommandAction.ResumeSession, command.Action);
+        Assert.Equal("42", arguments);
+    }
+
+    [Fact]
+    public void GetSuggestions_UsesCommandNameWhenArgumentsArePresent()
+    {
+        var suggestions = SlashCommands.GetSuggestions("/resume 42");
+
+        Assert.Single(suggestions);
+        Assert.Equal("/resume", suggestions[0].Name);
     }
 }

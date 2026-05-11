@@ -1,8 +1,9 @@
 ﻿const string RootDirectory = "/Users/spencer/coding-agent-demo";
+const string HarnessDirectoryName = ".coding-harness-demo";
 
-return await RunAsync(RootDirectory);
+return await RunAsync(RootDirectory, HarnessDirectoryName);
 
-static async Task<int> RunAsync(string rootDirectory)
+static async Task<int> RunAsync(string rootDirectory, string harnessDirectoryName)
 {
     var apiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
     if (string.IsNullOrWhiteSpace(apiKey))
@@ -14,7 +15,8 @@ static async Task<int> RunAsync(string rootDirectory)
     var options = new AgentLoopOptions(
         apiKey,
         Environment.GetEnvironmentVariable("OPENAI_MODEL") ?? "gpt-5.5",
-        rootDirectory
+        rootDirectory,
+        Path.Combine(rootDirectory, harnessDirectoryName)
     );
 
     var loop = new AgentLoop(options);
