@@ -14,13 +14,17 @@ internal sealed class AgentLoop
     You have file tools: ListFiles, ReadFile, SearchFiles, WriteFile, DeleteFile,
     and EditFile. ListFiles, ReadFile, and SearchFiles can inspect any path the
     process can access. WriteFile, DeleteFile, and EditFile are constrained to the
-    configured root directory. You also have hosted web search for current
-    information and documentation.
+    configured root directory. You also have Bash for shell commands and hosted
+    web search for current information and documentation.
     For large files, call ReadFile with startLine and lineCount to inspect sections.
 
-    You do not have bash, approvals, memory compression, or skills yet. Be direct
-    and honest about those limitations. Prefer reading files before proposing code
-    changes when repository context matters.
+    Bash commands require host approval before they run. For commands expected
+    to keep running, such as dotnet run, dev servers, and watchers, call Bash
+    with runInBackground=true, then use ReadBashProcess or StopBashProcess.
+    Prefer file tools before Bash when a purpose-built file tool can do the job.
+    You do not have memory compression or skills yet. Be direct and honest about
+    those limitations. Prefer reading files before proposing code changes when
+    repository context matters.
     """;
 
     private readonly AgentLoopOptions _options;
@@ -77,7 +81,8 @@ internal sealed class AgentLoop
             input.Equals("/quit", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static async ValueTask<object?> LogToolInvocationAsync(
+    private static async ValueTask<object?> LogAndGuardToolInvocationAsync(
+        ToolPermissionGuardrail permissionGuardrail,
         AIAgent agent,
         FunctionInvocationContext context,
         Func<FunctionInvocationContext, CancellationToken, ValueTask<object?>> next,
@@ -91,7 +96,7 @@ internal sealed class AgentLoop
             Console.WriteLine($"       {argument.Key}: {FormatArgument(argument.Value)}");
         }
 
-        return await next(context, cancellationToken);
+        return await permissionGuardrail.InvokeAsync(context, next, cancellationToken);
     }
 
     private static void LogHostedToolUpdates(AgentResponseUpdate update, ISet<string> loggedUpdates)
@@ -119,7 +124,17 @@ internal sealed class AgentLoop
     private static AIAgent CreateAgent(AgentLoopOptions options)
     {
         var fileTools = new FileTools(options.RootDirectory);
+        var bashTools = new BashTools(options.RootDirectory);
+        var permissionGuardrail = new ToolPermissionGuardrail(
+            [nameof(BashTools.Bash)],
+            PromptForToolApproval);
+
         IList<AITool> tools = fileTools.CreateTools();
+        foreach (var tool in bashTools.CreateTools())
+        {
+            tools.Add(tool);
+        }
+
         tools.Add(new HostedWebSearchTool());
 
         var agent = new OpenAIClient(options.ApiKey)
@@ -132,10 +147,63 @@ internal sealed class AgentLoop
 
         return agent
             .AsBuilder()
-            .Use(LogToolInvocationAsync)
+            .Use((agent, context, next, cancellationToken) =>
+                LogAndGuardToolInvocationAsync(permissionGuardrail, agent, context, next, cancellationToken))
             .Build();
     }
 #pragma warning restore OPENAI001
+
+    private static ToolApprovalResponse PromptForToolApproval(ToolPermissionRequest request)
+    {
+        Console.WriteLine("[permission] approval required");
+        Console.WriteLine($"             tool: {request.ToolName}");
+        Console.Write("Approve tool call? [y]es / [n]o / [Esc] cancel ");
+
+        if (Console.IsInputRedirected)
+        {
+            return ParseApprovalResponse(Console.ReadLine());
+        }
+
+        while (true)
+        {
+            var key = Console.ReadKey(intercept: true);
+            if (key.Key is ConsoleKey.Y)
+            {
+                Console.WriteLine("yes");
+                return ToolApprovalResponse.Approved;
+            }
+
+            if (key.Key is ConsoleKey.N or ConsoleKey.Enter)
+            {
+                Console.WriteLine("no");
+                return ToolApprovalResponse.Denied;
+            }
+
+            if (key.Key is ConsoleKey.Escape)
+            {
+                Console.WriteLine("cancel");
+                return ToolApprovalResponse.Cancelled;
+            }
+        }
+    }
+
+    private static ToolApprovalResponse ParseApprovalResponse(string? response)
+    {
+        response = response?.Trim();
+        if (response is not null &&
+            (response.Equals("y", StringComparison.OrdinalIgnoreCase) ||
+                response.Equals("yes", StringComparison.OrdinalIgnoreCase)))
+        {
+            return ToolApprovalResponse.Approved;
+        }
+
+        if (response is not null && response.Equals("cancel", StringComparison.OrdinalIgnoreCase))
+        {
+            return ToolApprovalResponse.Cancelled;
+        }
+
+        return ToolApprovalResponse.Denied;
+    }
 
     private static string FormatArgument(object? value)
     {

@@ -14,7 +14,8 @@ static async Task<int> RunAsync(string rootDirectory)
     var options = new AgentLoopOptions(
         apiKey,
         Environment.GetEnvironmentVariable("OPENAI_MODEL") ?? "gpt-5.5",
-        rootDirectory);
+        rootDirectory
+    );
 
     var loop = new AgentLoop(options);
     await loop.RunConversationAsync();
