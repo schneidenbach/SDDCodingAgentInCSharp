@@ -1,0 +1,26 @@
+{
+  "skill_name": "spencer-approved-frontends",
+  "evals": [
+    {
+      "id": 1,
+      "name": "fresh-vite-app-scaffold",
+      "prompt": "I want a fresh single-page React app I can run locally. It just needs a top bar with the title 'Inventory', a button labeled 'Add item', and a table below listing items (id, name, qty, status). Status should be one of 'in-stock', 'low', 'out'. Hardcode 6 sample rows. Give me the full file tree as files I can save, including package.json, vite config, tailwind config, and the actual source files.",
+      "expected_output": "Vite + React + TS + Tailwind 3.4 scaffold with Spencer's tokens (surface/ink/line + status ramp), 13px base, dense table, 1px borders, no shadows, status pills using soft bg + saturated text, no shadcn/Radix/icon library/clsx, custom cx() utility, manual routing or no routing, system font stack.",
+      "files": []
+    },
+    {
+      "id": 2,
+      "name": "dashboard-overview-page",
+      "prompt": "Build me a dashboard overview page component for a security review tool. It should show 4 stat cards across the top (Open findings, Critical, In review, Closed this week), a recent activity feed on the left, and a chart placeholder on the right. Use sample data inline.",
+      "expected_output": "Dense neutral overview. No gradients, no welcome hero, no oversized type. Stat cards use 1px borders, no shadows, tracked-label headers, 15px tabular-nums values. Severity is colored using a soft-bg + saturated-text pill pattern. Activity feed rows are border-b separated, 12-13px text. Chart placeholder is a bordered box, not a colored card.",
+      "files": []
+    },
+    {
+      "id": 3,
+      "name": "settings-form-with-modal",
+      "prompt": "Make me a settings page in React + Tailwind. It should have a form with: API endpoint (text input), API key (password input), default model (select with 3 options), enabled (toggle), and a 'Save' button. When the user clicks 'Reset all data' it should pop a confirmation modal with 'Cancel' and 'Reset' actions. Wire up the basic state but don't worry about persistence.",
+      "expected_output": "tracked-label form labels, 12px inputs with 1px line border + focus:border-ink, primary ink button + secondary line button, custom Modal primitive with bg-black/30 overlay + rounded-xl + the specific shadow string, no react-hook-form, no zod, no Radix Dialog, no icon library, plain useState.",
+      "files": []
+    }
+  ]
+}
